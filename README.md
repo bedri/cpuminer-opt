@@ -1,3 +1,20 @@
+# cpuminer-opt for KristaTech (`KRISTA` v2.3.1.0, Protocol `71009`)
+
+Optimized CPU miner for the **KristaTech (`KRISTA`)** ADAM Cooperative Hybrid Consensus (`-a adam` across 17 hashing algorithms) and KTIP-0016 (`v2.3.1.0`):
+
+- **ADAM Auto-Register:** Automatically registers and renews `0 KRISTA` Free Entry seats (`registerminer pow`) against local/pool `kristatechd` RPCs (port `27979` Mainnet, `27919` Testnet) and enforces `UPGRADE_MODELD` activation at Block `200` across all networks.
+- **Classic PoW & Epoch Dev Treasury:** Supports SegWit BIP 144 coinbase witness serialization and stateless `240`-block (`20` Testnet, `10` Regtest) epoch Dev Treasury payouts.
+
+### Quick Start (`KRISTA` v2.3.1.0)
+
+```bash
+./autogen.sh && ./configure --with-curl
+make -j$(nproc)
+./cpuminer -a adam -o http://127.0.0.1:27979 -u <rpcuser> -p <rpcpassword> --coinbase-addr=<KT_ADDRESS>
+```
+
+---
+
 cpuminer-opt is a fork of cpuminer-multi by TPruvot with optimizations
 imported from other miners developped by lucas Jones, djm34, Wolf0, pooler,
 Jeff garzik, ig0tik3d, elmad, palmd, and Optiminer, with additional
