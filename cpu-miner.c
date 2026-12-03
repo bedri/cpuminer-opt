@@ -145,6 +145,70 @@ static const char *krista_dev_fund_address(void)
    return NULL;
 }
 
+static int krista_treasury_interval(void)
+{
+   char chain_buf[16];
+   copy_krista_chain(chain_buf, sizeof(chain_buf));
+   if (strcmp(chain_buf, "main") == 0)
+      return 240;
+   if (strcmp(chain_buf, "test") == 0)
+      return 20;
+   if (strcmp(chain_buf, "regtest") == 0)
+      return 10;
+   return 0;
+}
+
+static int64_t krista_period_subsidy(int period)
+{
+   if (period < 0)
+      return 0;
+   if (period == 0)
+      return 1700000000LL;
+#if defined(__SIZEOF_INT128__)
+   static const unsigned __int128 FIXED_SCALE = 1000000000000000000ULL;
+   static const unsigned __int128 DECAY_NUM   = 978500000000000000ULL;
+   unsigned __int128 factor = FIXED_SCALE;
+   unsigned __int128 base = DECAY_NUM;
+   int exp = period;
+   while (exp > 0) {
+      if (exp & 1)
+         factor = (factor * base + (FIXED_SCALE / 2)) / FIXED_SCALE;
+      exp >>= 1;
+      if (exp > 0)
+         base = (base * base + (FIXED_SCALE / 2)) / FIXED_SCALE;
+   }
+   unsigned __int128 raw = (unsigned __int128)1700000000ULL * factor;
+   return (int64_t)((raw + (FIXED_SCALE / 2)) / FIXED_SCALE);
+#else
+   double f = 1.0;
+   for (int i = 0; i < period; i++)
+      f *= 0.9785;
+   return (int64_t)(1700000000.0 * f + 0.5);
+#endif
+}
+
+static int64_t krista_epoch_treasury_payout(int height)
+{
+   int interval = krista_treasury_interval();
+   if (height <= 1 || interval <= 0 || (height % interval) != 0)
+      return 0;
+   int start_h = height - interval + 1;
+   if (start_h < 2)
+      start_h = 2;
+   int64_t sum = 0;
+   int h = start_h;
+   while (h <= height) {
+      int period = (h - 2) / 259200;
+      int period_end = 2 + (period + 1) * 259200 - 1;
+      if (period_end > height)
+         period_end = height;
+      int64_t split = (krista_period_subsidy(period) * 7) / 100;
+      sum += split * (int64_t)(period_end - h + 1);
+      h = period_end + 1;
+   }
+   return sum;
+}
+
 static void interruptible_sleep(int seconds)
 {
    for (int i = 0; i < seconds && !g_exit_requested; i++)
@@ -216,7 +280,7 @@ static void *register_miner_thread_func(void *arg)
    interruptible_sleep(3 + (int)(jitter % 6));
 
    int wait_until_above_block = -1;
-   time_t last_promote_fail = 0;
+   time_t last_role_warn = 0;
    time_t last_active_log = 0;
    time_t last_locked_log = 0;
 
@@ -306,7 +370,7 @@ static void *register_miner_thread_func(void *arg)
       const char *check_req = "{\"method\": \"getadamminers\", \"params\": [], \"id\": 1}\r\n";
       err = 0;
       bool already_registered = false;
-      char track[32] = "pow_lock";
+      char track[32] = "zerocoin_pow";
       int unlock_height = 0;
       json_t *val = json_rpc_call(curl, rpc_url, rpc_userpass, check_req, &err, 0);
       if (val) {
@@ -350,49 +414,36 @@ static void *register_miner_thread_func(void *arg)
          continue;
       }
 
+      bool is_masternode = (strcmp(track, "masternode") == 0);
+      bool is_coin_lock = (strcmp(track, "coin_lock") == 0);
       bool is_zero_track = (strcmp(track, "zerocoin_pow") == 0 || strcmp(track, "bootstrap") == 0);
       bool is_test_or_reg = (strcmp(chain_buf, "regtest") == 0 || strcmp(chain_buf, "test") == 0);
-      bool test_modeld = (strcmp(chain_buf, "regtest") == 0 && current_blocks >= 200) ||
-                         (strcmp(chain_buf, "test") == 0 && current_blocks >= 500);
+      bool test_modeld = is_test_or_reg && current_blocks >= 200;
       int renew_window = is_zero_track ? (test_modeld ? 8 : 24) : (test_modeld ? 15 : 240);
       int blocks_remaining = (unlock_height > 0) ? (unlock_height - current_blocks) : 999999;
 
       bool should_register = !already_registered;
       bool is_renewal = false;
-      bool is_promotion = false;
 
       if (already_registered) {
-         if (unlock_height > 0 && blocks_remaining <= renew_window) {
+         if (is_masternode) {
+            time_t now = time(NULL);
+            if (now - last_role_warn >= 600) {
+               applog(LOG_WARNING, "ADAM Auto-Register: Address %s is a Masternode (LLMQ/Coordinator-only under KTIP-0016; excluded from ADAM miner committee).", coinbase_address);
+               last_role_warn = now;
+            }
+         } else if (is_coin_lock) {
+            if (unlock_height > 0 && blocks_remaining <= renew_window) {
+               time_t now = time(NULL);
+               if (now - last_role_warn >= 600) {
+                  applog(LOG_WARNING, "ADAM Auto-Register: Coin-Lock seat %s expires in %d blocks (<= %d). Renew manually with 'registerminer lock'.",
+                         coinbase_address, blocks_remaining, renew_window);
+                  last_role_warn = now;
+               }
+            }
+         } else if (unlock_height > 0 && blocks_remaining <= renew_window) {
             should_register = true;
             is_renewal = true;
-         } else if (is_zero_track && (time(NULL) - last_promote_fail >= 120)) {
-            const char *lu_req = "{\"method\": \"listunspent\", \"params\": [100], \"id\": 1}\r\n";
-            int lu_err = 0;
-            json_t *lu_val = json_rpc_call(curl, rpc_url, rpc_userpass, lu_req, &lu_err, JSON_RPC_IGNOREERR);
-            if (lu_val) {
-               json_t *lu_res = json_object_get(lu_val, "result");
-               if (lu_res && json_is_array(lu_res)) {
-                  double spendable_sum = 0.0;
-                  size_t n_utxo = json_array_size(lu_res);
-                  for (size_t i = 0; i < n_utxo; i++) {
-                     json_t *u = json_array_get(lu_res, i);
-                     if (!u || !json_is_object(u)) continue;
-                     json_t *sp = json_object_get(u, "spendable");
-                     if (sp && json_is_boolean(sp) && !json_is_true(sp))
-                        continue;
-                     json_t *amt = json_object_get(u, "amount");
-                     if (amt && json_is_number(amt))
-                        spendable_sum += json_number_value(amt);
-                  }
-                  if (spendable_sum >= 10.01) {
-                     should_register = true;
-                     is_promotion = true;
-                     applog(LOG_NOTICE, "ADAM Auto-Register: Miner %s has %.2f KRISTA matured; promoting %s -> 10 KRISTA pow_lock...",
-                            coinbase_address, spendable_sum, track);
-                  }
-               }
-               json_decref(lu_val);
-            }
          }
       }
 
@@ -417,7 +468,7 @@ static void *register_miner_thread_func(void *arg)
       if (is_renewal) {
          applog(LOG_NOTICE, "ADAM Auto-Register: Miner %s (%s) in renewal window (%d blocks left <= %d). Triggering registerminer pow...",
                 coinbase_address, track, blocks_remaining, renew_window);
-      } else if (!is_promotion) {
+      } else {
          applog(LOG_NOTICE, "ADAM Auto-Register: Miner %s is not registered. Triggering registerminer pow...",
                 coinbase_address);
       }
@@ -434,7 +485,7 @@ static void *register_miner_thread_func(void *arg)
          json_t *error_obj = json_object_get(val, "error");
          if (result && json_is_string(result) && (!error_obj || json_is_null(error_obj))) {
             applog(LOG_NOTICE, "ADAM Auto-Register: Successfully %s miner! TxID: %s",
-                   is_renewal ? "renewed" : (is_promotion ? "promoted" : "registered"),
+                   is_renewal ? "renewed" : "registered",
                    json_string_value(result));
             wait_until_above_block = current_blocks;
             last_active_log = 0;
@@ -445,8 +496,6 @@ static void *register_miner_thread_func(void *arg)
          } else if (error_obj && !json_is_null(error_obj)) {
             json_t *msg_obj = json_object_get(error_obj, "message");
             const char *msg = (msg_obj && json_is_string(msg_obj)) ? json_string_value(msg_obj) : "Unknown error";
-            if (is_promotion)
-               last_promote_fail = time(NULL);
             if (strstr(msg, "mempool") != NULL || strstr(msg, "next block") != NULL ||
                 strstr(msg, "already in progress") != NULL) {
                applog(LOG_NOTICE, "ADAM Auto-Register: %s (waiting for block #%d)", msg, current_blocks + 1);
@@ -471,8 +520,6 @@ static void *register_miner_thread_func(void *arg)
          }
          json_decref(val);
       } else {
-         if (is_promotion)
-            last_promote_fail = time(NULL);
          applog(LOG_ERR, "ADAM Auto-Register: JSON-RPC call failed (code %d)", err);
       }
       curl_easy_cleanup(curl);
@@ -1116,7 +1163,6 @@ static bool gbt_work_decode( const json_t *val, struct work *work )
    }
    tx_count = (int) json_array_size( txa );
    tx_size = 0;
-   int64_t total_fees = 0;
    for ( i = 0; i < tx_count; i++ )
    {
       const json_t *tx = json_array_get( txa, i );
@@ -1126,9 +1172,6 @@ static bool gbt_work_decode( const json_t *val, struct work *work )
          applog( LOG_ERR, "JSON invalid transactions" );
          goto out;
       }
-      json_t *fee_obj = json_object_get( tx, "fee" );
-      if ( fee_obj && json_is_integer( fee_obj ) )
-         total_fees += (int64_t) json_integer_value( fee_obj );
       tx_size += (int) ( strlen( tx_hex ) / 2 );
    }
 
@@ -1175,14 +1218,23 @@ static bool gbt_work_decode( const json_t *val, struct work *work )
 
       if ( opt_algo == ALGO_ADAM && work->height > 1 && cbvalue > 0 )
       {
-         int64_t block_subsidy = ( cbvalue > total_fees ) ? ( cbvalue - total_fees ) : 0;
-         treasury_val = ( block_subsidy * 7 ) / 100;
+         if ( krista_treasury_interval() <= 0 )
+         {
+            applog( LOG_ERR, "Classic PoW block %d requires known chain for epoch treasury schedule", work->height );
+            goto out;
+         }
+         treasury_val = krista_epoch_treasury_payout( work->height );
          if ( treasury_val > 0 )
          {
+            if ( treasury_val >= cbvalue )
+            {
+               applog( LOG_ERR, "Classic PoW block %d treasury payout exceeds coinbasevalue", work->height );
+               goto out;
+            }
             const char *dev_addr = krista_dev_fund_address();
             if ( !dev_addr )
             {
-               applog( LOG_ERR, "Classic PoW block %d requires known chain for 7%% Dev Fund output", work->height );
+               applog( LOG_ERR, "Classic PoW block %d requires known chain for Dev Fund output", work->height );
                goto out;
             }
             treasury_script_size = address_to_script( treasury_script, sizeof(treasury_script), dev_addr );
@@ -1335,9 +1387,26 @@ static bool gbt_work_decode( const json_t *val, struct work *work )
    }
 
    n = varint_encode( txc_vi, 1 + tx_count );
-   work->txs = (char*) malloc( 2 * ( n + cbtx_size + tx_size ) + 1 );
+   int cbtx_wire_size = cbtx_size + ( segwit ? 36 : 0 );
+   work->txs = (char*) malloc( 2 * ( n + cbtx_wire_size + tx_size ) + 1 );
    bin2hex( work->txs, txc_vi, n );
-   bin2hex( work->txs + 2*n, cbtx, cbtx_size );
+   if ( segwit && cbtx_size >= 8 )
+   {
+      uchar *cb_wire = (uchar*) calloc( 1, (size_t)cbtx_wire_size );
+      memcpy( cb_wire, cbtx, 4 );
+      cb_wire[4] = 0x00;
+      cb_wire[5] = 0x01;
+      memcpy( cb_wire + 6, cbtx + 4, (size_t)(cbtx_size - 8) );
+      cb_wire[6 + cbtx_size - 8] = 0x01;
+      cb_wire[7 + cbtx_size - 8] = 0x20;
+      memcpy( cb_wire + cbtx_wire_size - 4, cbtx + cbtx_size - 4, 4 );
+      bin2hex( work->txs + 2*n, cb_wire, cbtx_wire_size );
+      free( cb_wire );
+   }
+   else
+   {
+      bin2hex( work->txs + 2*n, cbtx, cbtx_size );
+   }
 
    /* generate merkle root */
    merkle_tree = (uchar(*)[32]) calloc( ( (1 + tx_count + 1) & ~1 ), 32 );
